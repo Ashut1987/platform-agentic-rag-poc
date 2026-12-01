@@ -1,0 +1,24 @@
+# Core Vector Database & Telemetry
+pinecone[grpc]
+arize-phoenix>=4.0.0
+openinference-instrumentation-langchain
+
+# LangChain Ecosystem Stable Modules
+langchain>=0.3.0
+langgraph>=0.2.0
+langchain-ollama>=0.2.0
+langchain-huggingface>=0.0.3
+langchain-text-splitters>=0.3.0
+
+# Native File Parsing Libraries
+pypdf>=4.0.0
+docx2txt>=0.8
+
+# Mathematical and AI Inference Computation Backends
+sentence-transformers>=3.0.0
+openai==1.109.1
+datasets>=2.14.0
+ragas>=0.2.0
+
+# System Utilities
+python-dotenv>=1.0.0

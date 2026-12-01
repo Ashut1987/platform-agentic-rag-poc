@@ -1,0 +1,3 @@
+Workday core architecture policies require strict data boundary controls across clusters. Tenant tracking databases enforce isolation by mapping strict organization IDs to specific runtime keys. Security criteria dictate that all payroll visibility is gated behind multi-factor authorization tokens. No single node or untrusted process can access clearing accounts directly without security clearance.
+
+Regarding infrastructural boundaries, enterprise system architectural deployments mandate complete network separation. Kubernetes pods must implement internal zero-trust networking parameters. Cross-cluster communications must route exclusively via managed ingress tunnels equipped with mutual TLS authorization.

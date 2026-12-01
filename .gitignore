@@ -1,0 +1,18 @@
+# Virtual Environment local files
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Heavy weights binary directory (DO NOT UPLOAD THESE TO GITHUB)
+models/
+*.gguf
+
+# Environment hidden key payloads
+.env
+
+# System tracing blocks & caches
+.phoenix/
+phoenix.db
+.idea/
+.vscode/
