@@ -1,79 +1,114 @@
-# Production-Grade Local Agentic RAG Proof of Concept (POC)
+# Production-Grade Decoupled Agentic RAG System
 
-An enterprise-grade, local-first **Agentic RAG (Retrieval-Augmented Generation) System** built to parse multi-format documentation portfolio data, handle semantic contextual indexing securely on your local hardware, and run cyclic execution graphs utilizing an automated critique loop to eliminate model hallucinations.
-
----
-
-## 🏗️ Technical Architecture Highlights
-
-### 1. Ingestion Engine Pipeline (`ingest.py`)
-* **Abstractions Removed:** Bypassed old monolithic dependencies by utilizing direct, native Python `os.walk` handlers.
-* **Multi-Format Native Extractors:** Parses `.txt` natively, extractions from `.pdf` documents via `pypdf`, and reads `.docx` Microsoft Word files natively using `docx2txt`.
-* **Hierarchical Text Chunking:** Implements LangChain's `RecursiveCharacterTextSplitter` configured with a sliding window of `chunk_size=1000` characters and `chunk_overlap=200` paragraph overlap buffers to ensure context continuity.
-* **Cost-Effective Local Embeddings:** Transforms raw document fragments into 384-dimensional dense vectors using a local HuggingFace `all-MiniLM-L6-v2` instance running on your machine for zero cost.
-
-### 2. Runtime Execution Machine (`app.py`)
-* **State Machine Coordination:** Managed using **LangGraph** to process data transitions through an asymmetric cyclic thread loop state object.
-* **Intent Query Decomposition:** Breaks the target user question down into distinct variations to retrieve context from Pinecone comprehensively.
-* **Live Vector Cloud Querying:** Generates vectors for questions on the fly and matches them against your cloud **Pinecone Serverless Index**, extracting readable plain text directly out of the matched vector metadata payloads.
-* **Self-RAG Alignment Check:** Employs a local Critic LLM to run an automated check post-generation. If a contradiction or hallucination is flagged, it rejects the draft, refines search keywords, and loops back to query Pinecone again.
-* **Programmatic Quality Assessment:** Uses the modern **Ragas** factory client wrapper to generate mathematical score evaluations for *Faithfulness* and *Answer Relevancy*.
+An enterprise-grade, resource-optimized **Agentic RAG (Retrieval-Augmented Generation)** portfolio assistant. This system features an asynchronous state graph orchestration loop built on **LangGraph**, live indexing against a cloud **Pinecone Index**, a localized adversarial fact-checking gate (**Self-RAG**), and a completely decoupled front-end architecture.
 
 ---
 
-## 🛠️ Environment Prerequisites
+## 🏗️ Architectural Topology Diagram
 
-### 1. System Requirements & Global Packages
-* Installed Python 3.11 or newer.
-* Downloaded and running the local inference engine from [Ollama.com](https://ollama.com).
+```text
+       +-------------------------------------------------+
 
-### 2. Download the System Models
-Open your terminal window and download the required open-source generation and evaluation model weights:
-```bash
-# Core Synthesis Model
-ollama pull llama3.1
+       |         USER WEB INTERFACE (ui.py)             |
+       |  Streamlit Chat Application Dashboard UI [8501] |
+       +-----------------------┬-------------------------+
+                               │
+                               │ Asynchronous HTTP REST (Proxy Bypass)
+                               ▼
+       +-------------------------------------------------+
 
-# Ultra-Lightweight high-performance Critic model (Optimized for low RAM footprint)
-ollama pull qwen2.5:0.5b
+       |         API SERVER GATEWAY (api.py)             |
+       |  FastAPI Router / Dedicated OS Worker Thread     |
+       +-----------------------┬-------------------------+
+                               │
+                               │ Thread-Isolated Invoke State
+                               ▼
+       +-------------------------------------------------+
+
+       |       CORE STATE MACHINE CORE (app.py)          |
+       |  LangGraph Cyclic Orchestrator Workflow         |
+       +------------------┬─────────────────┬------------+
+                          │                 │
+     Live Vector Queries  │                 │ Local Sockets (Port 11435)
+                          ▼                 ▼
+   ┌───────────────────────────┐     ┌───────────────────────────┐
+   │  PINECONE CLOUD DATABASE  │     │   LOCAL EVALUATOR CRITIC  │
+   │ Serverless Context Index  │     │   llama-server / Qwen 0.5B│
+   └───────────────────────────┘     └───────────────────────────┘
 ```
 
 ---
 
-## 🚀 Setup & Execution Guide
+## ⚡ Key Architectural Optimizations (Low-Compute Update)
 
-### 1. Synchronize the Dependencies
-Clone or open your project workspace folder, initialize a Python virtual environment, and install the complete frozen package requirements blueprint simultaneously:
+1. **Decoupled API & User Interface Layer:** Separates user interactions from heavy model execution frameworks, resolving Windows async thread locks.
+2. **GPU-Free Native CPU Execution:** Configures local compute instances via `llama-server.exe` to run strictly inside system memory using `--device none`, completely wiping out local graphics hardware `OutOfDeviceMemory` allocation crashes.
+3. **Adversarial Fact-Check Quality Gate (Self-RAG):** Integrates an active local micro-critic (`Qwen2.5`) to validate synthesis responses on the fly, systematically eliminating hallucinations.
+4. **Context Throttling & Direct IP Bindings:** Restricts retrieval limits dynamically to optimize CPU processing footprints, allowing synthesis loops to resolve in under 5 seconds.
+
+---
+
+## 🛠️ Environment Workspace Initialization
+
+### 1. Model Matrix Requirements
+To keep your laptop's memory footprint light, download and run the micro evaluator critic model. Ensure it is configured with low-thread constraints inside its own standalone PowerShell background terminal:
+
+```powershell
+cd C:\Users\ashut\platform-agentic-rag-poc
+
+# Run the localized validation gate on Port 11435 using system RAM
+llama-server --model ./models/Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf --port 11435 --ctx-size 2048 --gpu-layers 0 --threads 2 --device none
+```
+
+### 2. Synchronization of Project Files
+Initialize your virtual environment, update pip tracking files, and synchronize your package dependencies:
 ```bash
 python -m venv venv
-# Activate on Windows:
+# On Windows PowerShell:
 .\venv\Scripts\activate
 
-pip install -r requirements.txt
+pip install fastapi uvicorn streamlit httpx pinecone-client langchain-core langchain-openai langchain-ollama python-dotenv datasets ragas
 ```
 
-### 2. Setup your Configuration Variables (`.env`)
-Create a file named exactly `.env` in your project root folder and save your deployment parameters:
+### 3. File System Parameter Specifications (`.env`)
+Create an explicit environment configuration block inside a file named exactly `.env` in your root folder:
 ```env
 PINECONE_API_KEY=your_secret_pinecone_cloud_key_here
 INDEX_NAME=agentic-rag-poc
 DATA_DIR=data_source
-HF_TOKEN=your_free_hugging_face_access_token_here
-```
-
-### 3. Run Ingestion Pipeline Workflow
-Drop your resumes, policy docs, and files inside your `data_source/` directory folder, and kick off the indexing process:
-```bash
-python ingest.py
-```
-
-### 4. Run Live Agentic Engine Query
-Execute the main application graph to communicate with your live database context:
-```bash
-python app.py
+HF_TOKEN=your_upgraded_hf_write_token_here
 ```
 
 ---
 
-## 📊 Evaluation & Verification Capabilities
-* **Tracing UI Panel:** Run `phoenix serve` in an alternate terminal window to view detailed runtime logs and check latency tracking profiles dynamically at `http://127.0.0.1:6006`.
-* **Programmatic Scorecard:** View automated decimal point precision output summaries calculated directly inside your terminal panel at the end of every run.
+## 🚀 Runtime Execution Matrix
+
+To run the complete production workspace layout, launch these processes across separate terminal windows:
+
+* **Terminal Window 1: The Core Backend API Server Gateway**
+  ```bash
+  .\venv\Scripts\activate
+  python api.py
+  ```
+  *Hosts the worker-thread isolated endpoint at `http://127.0.0.1:8000` (Swagger docs live at `/docs`).*
+
+* **Terminal Window 2: The Visual Chat Application Interface**
+  ```bash
+  .\venv\Scripts\activate
+  streamlit run ui.py
+  ```
+  *Spins up your user dashboard application window natively on Port `8501`.*
+
+---
+
+## ⚠️ Git Configuration Rules (`.gitignore`)
+This repository enforces strict size parameters. Heavy models and hidden machine tracing caches are systematically ignored before pushes to the cloud repository branch:
+```text
+venv/
+__pycache__/
+models/
+*.gguf
+.env
+.phoenix/
+phoenix.db
+```
