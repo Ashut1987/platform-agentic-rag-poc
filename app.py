@@ -1,143 +1,306 @@
+import json
+import logging
 import os
 import asyncio
-from typing import List, Dict, Any, Literal
-from typing_extensions import TypedDict
+import re
+from typing import Any, Dict, List, Literal, TypedDict
+from urllib.parse import urlsplit, urlunsplit
+
 from dotenv import load_dotenv
-from pinecone import Pinecone
+from langchain_core.prompts import PromptTemplate
 from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_openai import ChatOpenAI
+from langgraph.graph import END, StateGraph
+from pinecone import Pinecone
 
-# Load keys dynamically from your local .env file
 load_dotenv()
+logger = logging.getLogger(__name__)
 
-PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
-INDEX_NAME = os.getenv("INDEX_NAME", "agentic-rag-poc")
-HF_TOKEN = os.getenv("HF_TOKEN")
-if not PINECONE_API_KEY:
-    print("❌ Error: PINECONE_API_KEY variable is missing from your '.env' file.")
-    import sys
-    sys.exit(1)
 
-print("⚙️ Initializing local vector query embedding engine...")
-embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+class ConfigurationError(RuntimeError):
+    pass
 
-pc = Pinecone(api_key=PINECONE_API_KEY)
-index = pc.Index(INDEX_NAME)
 
-# --- 1. LANGGRAPH STATE DEFINITION ---
-from langgraph.graph import StateGraph, END
+class RetrievedChunk(TypedDict):
+    id: str
+    doc_id: str
+    doc_version: str
+    content: str
+    source: str
+    title: str
+    document_type: str
+    date: str
+    section: str
+    chunk_index: int
+    score: float
 
-class GraphState(TypedDict):
+
+class GraphState(TypedDict, total=False):
     query: str
+    document_type: Literal["txt", "pdf", "docx"]
+    source: str
     sub_queries: List[str]
-    retrieved_documents: List[str]
-    reranked_documents: List[str]
+    retrieved_documents: List[RetrievedChunk]
+    reranked_documents: List[RetrievedChunk]
     generation: str
     loop_count: int
-    is_faithful: bool
+    critic_verdict: Dict[str, Any]
+    rejected: bool
 
-# ============================================================================
-# --- 2. COMPUTE-OPTIMIZED NATIVE SERVER INFRASTRUCTURE (LLAMA.CPP) ---
-# ============================================================================
-from langchain_core.prompts import PromptTemplate
-from langchain_openai import ChatOpenAI
 
-print("📡 Connecting to local low-compute llama-server nodes...")
-
-# Primary Generator Model (Now mapped to your ultra-fast 1.5B CPU server)
-generator_llm = ChatOpenAI(
-    base_url="http://127.0.0", 
-    api_key="local-token-bypass",
-    model="qwen-1.5b",
-    temperature=0.3,
-    timeout=60.0  
-)
-
-# Ultra-fast Evaluator Critic Model
-critic_llm = ChatOpenAI(
-    base_url="http://127.0.0", 
-    api_key="local-token-bypass",
-    model="qwen-critic",
-    temperature=0.0,
-    timeout=15.0  
-)
-
-class ProductionAgentGraph:
-    def __init__(self):
-        self.max_loops = 2
-
-    async def intent_routing_node(self, state: GraphState) -> Dict[str, Any]:
-        print(" -> [Node: Intent Routing & Decomposing]")
+def parse_critic_verdict(value: str) -> Dict[str, Any]:
+    try:
+        verdict = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
         return {
-            "sub_queries": [state["query"], f"core background details for {state['query']}"],
-            "loop_count": state.get("loop_count", 0) + 1
+            "groundedness": False,
+            "relevance": False,
+            "insufficient_evidence": True,
+            "unsupported_claims": [],
         }
 
-    async def retrieval_node(self, state: GraphState) -> Dict[str, Any]:
-        print(f" -> [Node: Executing Live Pinecone Retrieval for {len(state['sub_queries'])} queries]")
-        unique_documents = []
-        
-        for sub_q in state["sub_queries"]:
-            try:
-                query_vector = embeddings.embed_query(sub_q)
-                response = index.query(
-                    vector=query_vector,
-                    # OPTIMIZATION: Throttling top_k from 3 down to 1 trims the text context footprint.
-                    # This allows your laptop CPU to process the generation in under 4 seconds flat!
-                    top_k=1,
-                    include_metadata=True
-                )
-                for match in response.get("matches", []):
-                    if "metadata" in match and "content" in match["metadata"]:
-                        unique_documents.append(match["metadata"]["content"])
-            except Exception as e:
-                print(f"  ⚠️ Pinecone query lookup error on sub-query '{sub_q}': {str(e)}")
-                
-        deduplicated_docs = list(set(unique_documents))
-        return {"retrieved_documents": deduplicated_docs}
+    required_bools = ("groundedness", "relevance", "insufficient_evidence")
+    if (
+        not isinstance(verdict, dict)
+        or any(type(verdict.get(key)) is not bool for key in required_bools)
+        or not isinstance(verdict.get("unsupported_claims"), list)
+        or any(not isinstance(claim, str) for claim in verdict["unsupported_claims"])
+    ):
+        return {
+            "groundedness": False,
+            "relevance": False,
+            "insufficient_evidence": True,
+            "unsupported_claims": [],
+        }
+    return verdict
 
+
+def _local_health_url(base_url: str) -> str:
+    parsed = urlsplit(base_url)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/v1"):
+        path = path[:-3]
+    return urlunsplit((parsed.scheme, parsed.netloc, path + "/health", "", ""))
+
+
+class ProductionAgentGraph:
+    def __init__(self) -> None:
+        pinecone_api_key = os.getenv("PINECONE_API_KEY")
+        if not pinecone_api_key:
+            raise ConfigurationError("PINECONE_API_KEY must be configured.")
+
+        self.index_name = os.getenv("INDEX_NAME", "agentic-rag-poc")
+        self.namespace = os.getenv("PINECONE_NAMESPACE", "portfolio-documents")
+        self.local_model_base_url = os.getenv(
+            "LOCAL_MODEL_BASE_URL", "http://127.0.0.1:11435/v1"
+        ).rstrip("/")
+        self.embeddings = HuggingFaceEmbeddings(
+            model_name=os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+        )
+        self.pinecone = Pinecone(api_key=pinecone_api_key)
+        self.index = self.pinecone.Index(self.index_name)
+        self.generator_llm = ChatOpenAI(
+            base_url=self.local_model_base_url,
+            api_key=os.getenv("LOCAL_MODEL_API_KEY", "local-token-bypass"),
+            model=os.getenv("GENERATOR_MODEL", "local-model"),
+            temperature=0.3,
+            timeout=float(os.getenv("LLM_TIMEOUT_SECONDS", "60")),
+        )
+        self.critic_llm = ChatOpenAI(
+            base_url=self.local_model_base_url,
+            api_key=os.getenv("LOCAL_MODEL_API_KEY", "local-token-bypass"),
+            model=os.getenv("CRITIC_MODEL", "local-model"),
+            temperature=0.0,
+            timeout=float(os.getenv("CRITIC_TIMEOUT_SECONDS", "15")),
+        )
+        self.max_rewrites = int(os.getenv("MAX_QUERY_REWRITES", "1"))
+
+    async def intent_routing_node(self, state: GraphState) -> Dict[str, Any]:
+        return {"sub_queries": [state["query"]], "loop_count": 0}
+
+    async def retrieval_node(self, state: GraphState) -> Dict[str, Any]:
+        chunks_by_id: Dict[str, RetrievedChunk] = {}
+        for sub_query in state["sub_queries"]:
+            query_vector = await asyncio.to_thread(self.embeddings.embed_query, sub_query)
+            query_options = {
+                "vector": query_vector,
+                "top_k": 8,
+                "include_metadata": True,
+                "namespace": self.namespace,
+            }
+            metadata_filter = {}
+            if state.get("document_type"):
+                metadata_filter["document_type"] = {"$eq": state["document_type"]}
+            if state.get("source"):
+                metadata_filter["source"] = {"$eq": state["source"]}
+            if metadata_filter:
+                query_options["filter"] = metadata_filter
+            response = await asyncio.to_thread(self.index.query, **query_options)
+            for match in response.get("matches", []):
+                metadata = match.get("metadata") or {}
+                content = metadata.get("content")
+                if not content:
+                    continue
+                chunk_id = str(match.get("id", ""))
+                chunk: RetrievedChunk = {
+                    "id": chunk_id,
+                    "doc_id": str(metadata.get("doc_id", "")),
+                    "doc_version": str(metadata.get("doc_version", "")),
+                    "content": str(content),
+                    "source": str(metadata.get("source", "unknown")),
+                    "title": str(metadata.get("title", metadata.get("source", "unknown"))),
+                    "document_type": str(metadata.get("document_type", "")),
+                    "date": str(metadata.get("date", "")),
+                    "section": str(metadata.get("section", "")),
+                    "chunk_index": int(metadata.get("chunk_index", 0)),
+                    "score": float(match.get("score") or 0.0),
+                }
+                previous = chunks_by_id.get(chunk_id)
+                if previous is None or chunk["score"] > previous["score"]:
+                    chunks_by_id[chunk_id] = chunk
+        ordered_chunks = sorted(
+            chunks_by_id.values(), key=lambda chunk: chunk["score"], reverse=True
+        )
+        return {"retrieved_documents": ordered_chunks}
 
     async def rerank_node(self, state: GraphState) -> Dict[str, Any]:
-        print(" -> [Node: Cohere Reranking Interface]")
-        return {"reranked_documents": state["retrieved_documents"]}
+        query_terms = set(re.findall(r"\w+", state["query"].lower()))
+        ranked_chunks = []
+        for chunk in state.get("retrieved_documents", []):
+            content_terms = set(re.findall(r"\w+", chunk["content"].lower()))
+            lexical_overlap = len(query_terms & content_terms) / max(len(query_terms), 1)
+            ranked_chunks.append(
+                {**chunk, "score": chunk["score"] + 0.25 * lexical_overlap}
+            )
+        ranked_chunks.sort(key=lambda chunk: chunk["score"], reverse=True)
+        return {"reranked_documents": ranked_chunks[:5]}
 
     async def generation_node(self, state: GraphState) -> Dict[str, Any]:
-        print(" -> [Node: Llama.cpp Generator]")
-        prompt = PromptTemplate.from_template(
-            "Context:\n{context}\n\nQuestion: {question}\n\nProvide a precise, factual response based strictly on the context:"
+        context = "\n\n".join(
+            f"[{chunk['source']}#{chunk['chunk_index']}] {chunk['content']}"
+            for chunk in state.get("reranked_documents", [])
         )
-        context_str = "\n".join(state["reranked_documents"])
-        chain = prompt | generator_llm
-        
-        # Safe Asynchronous execution via your local infrastructure
-        response = await chain.ainvoke({"context": context_str, "question": state["query"]})
-        
-        # FIX: Cleanly extract text content directly out of ChatOpenAI response wrapper object
-        generated_text = response.content if hasattr(response, 'content') else str(response)
-        return {"generation": generated_text}
-
-    async def evaluate_generation_edge(self, state: GraphState) -> Literal["valid", "invalid", "retry"]:
-        print(" -> [Conditional Edge: Evaluating Hallucinations with Critic LLM]")
         prompt = PromptTemplate.from_template(
-            "Instructions: Assess if the draft answer is generally supported by the facts in the context. "
-            "If the answer is a good summary of the context, reply with 'YES'. "
-            "If it contains completely fabricated lies, reply with 'NO'.\n\n"
-            "Context: {context}\n\nDraft Answer: {generation}\n\n"
-            "Reply with exactly one word: 'YES' or 'NO':"
+            "Answer the question using only the supplied context. If the context "
+            "does not contain the answer, say that there is insufficient evidence.\n\n"
+            "Context:\n{context}\n\nQuestion: {question}\n\nAnswer:"
         )
-        context_str = "\n".join(state["reranked_documents"])
-        chain = prompt | critic_llm
-        
-        verdict = await chain.ainvoke({"context": context_str, "generation": state["generation"]})
-        verdict_str = verdict.content if hasattr(verdict, 'content') else str(verdict)
-        cleaned_verdict = verdict_str.strip().upper()
-        print(f"    [Critic Evaluation Result: {cleaned_verdict}]")
+        response = await (prompt | self.generator_llm).ainvoke(
+            {"context": context, "question": state["query"]}
+        )
+        return {"generation": str(response.content)}
 
-        if "YES" in cleaned_verdict or state["loop_count"] >= self.max_loops:
+    async def critic_node(self, state: GraphState) -> Dict[str, Any]:
+        context = "\n\n".join(
+            f"[{chunk['source']}#{chunk['chunk_index']}] {chunk['content']}"
+            for chunk in state.get("reranked_documents", [])
+        )
+        prompt = PromptTemplate.from_template(
+            "Evaluate the draft only against the supplied context. Return only a JSON "
+            "object with boolean fields groundedness, relevance, insufficient_evidence, "
+            "and unsupported_claims as an array of strings. groundedness is true only "
+            "when every factual claim is supported. relevance is true only when the "
+            "answer addresses the question. insufficient_evidence is true when the "
+            "context cannot support a reliable answer.\n\n"
+            "Context:\n{context}\n\nQuestion: {question}\n\nDraft:\n{generation}\n\nJSON:"
+        )
+        response = await (prompt | self.critic_llm).ainvoke(
+            {
+                "context": context,
+                "question": state["query"],
+                "generation": state["generation"],
+            }
+        )
+        verdict = parse_critic_verdict(str(response.content))
+        return {"critic_verdict": verdict}
+
+    def route_after_critic(
+        self, state: GraphState
+    ) -> Literal["valid", "retry", "invalid"]:
+        verdict = state.get("critic_verdict", {})
+        if (
+            verdict["groundedness"]
+            and verdict["relevance"]
+            and not verdict["insufficient_evidence"]
+        ):
             return "valid"
-            
-        print(" ❌ Potential misalignment found. Branching back to refine queries.")
-        return "retry"
+        if state.get("loop_count", 0) < self.max_rewrites:
+            return "retry"
+        return "invalid"
 
+    async def rewrite_node(self, state: GraphState) -> Dict[str, Any]:
+        context = "\n\n".join(
+            chunk["content"] for chunk in state.get("reranked_documents", [])
+        )
+        prompt = PromptTemplate.from_template(
+            "Rewrite the search query to retrieve evidence that could address the "
+            "original question and resolve the draft's identified evidence gaps. "
+            "Use the draft and context to avoid repeating an unhelpful query. "
+            "Return only one concise search query.\n\n"
+            "Original question: {question}\nDraft answer: {generation}\n"
+            "Retrieved context: {context}\n"
+            "Unsupported claims: {unsupported_claims}\nRewritten query:"
+        )
+        verdict = state.get("critic_verdict", {})
+        response = await (prompt | self.generator_llm).ainvoke(
+            {
+                "question": state["query"],
+                "generation": state.get("generation", ""),
+                "context": context,
+                "unsupported_claims": json.dumps(
+                    verdict.get("unsupported_claims", [])
+                ),
+            }
+        )
+        rewritten_query = str(response.content).strip()
+        if not rewritten_query or rewritten_query.casefold() == state["query"].casefold():
+            evidence_gap = " ".join(verdict.get("unsupported_claims", []))
+            if not evidence_gap:
+                evidence_gap = context[:200].strip() or "supporting evidence and details"
+            rewritten_query = f"{state['query']} {evidence_gap[:200]}".strip()
+        return {
+            "sub_queries": [rewritten_query],
+            "loop_count": state.get("loop_count", 0) + 1,
+        }
+
+    async def reject_node(self, state: GraphState) -> Dict[str, Any]:
+        return {
+            "generation": (
+                "I don't have enough evidence in the indexed documents to answer "
+                "that reliably."
+            ),
+            "rejected": True,
+        }
+
+    async def check_dependencies(self) -> Dict[str, bool]:
+        async def check_pinecone() -> bool:
+            try:
+                await asyncio.to_thread(self.index.describe_index_stats)
+                return True
+            except Exception as error:
+                logger.warning(
+                    "Pinecone readiness check failed (%s).", type(error).__name__
+                )
+                return False
+
+        async def check_model() -> bool:
+            import httpx
+
+            try:
+                async with httpx.AsyncClient(timeout=2.0) as client:
+                    response = await client.get(_local_health_url(self.local_model_base_url))
+                return response.is_success
+            except httpx.HTTPError as error:
+                logger.warning(
+                    "Local model readiness check failed (%s).",
+                    type(error).__name__,
+                )
+                return False
+
+        pinecone_ready, model_ready = await asyncio.gather(
+            check_pinecone(), check_model()
+        )
+        return {"pinecone": pinecone_ready, "local_model": model_ready}
 
     def build_graph(self):
         workflow = StateGraph(GraphState)
@@ -145,63 +308,20 @@ class ProductionAgentGraph:
         workflow.add_node("retrieval", self.retrieval_node)
         workflow.add_node("rerank", self.rerank_node)
         workflow.add_node("generator", self.generation_node)
+        workflow.add_node("critic", self.critic_node)
+        workflow.add_node("rewrite", self.rewrite_node)
+        workflow.add_node("reject", self.reject_node)
 
         workflow.set_entry_point("intent_routing")
         workflow.add_edge("intent_routing", "retrieval")
         workflow.add_edge("retrieval", "rerank")
         workflow.add_edge("rerank", "generator")
-
+        workflow.add_edge("generator", "critic")
         workflow.add_conditional_edges(
-            "generator",
-            self.evaluate_generation_edge,
-            {"valid": END, "invalid": END, "retry": "intent_routing"}
+            "critic",
+            self.route_after_critic,
+            {"valid": END, "retry": "rewrite", "invalid": "reject"},
         )
+        workflow.add_edge("rewrite", "retrieval")
+        workflow.add_edge("reject", END)
         return workflow.compile()
-
-# --- 3. OPTIMIZED RAGAS EVALUATION RUNNER (BACKGROUND THREAD ISOLATED) ---
-from datasets import Dataset
-from ragas import evaluate
-from ragas.metrics.collections import Faithfulness, AnswerRelevancy
-from ragas.llms import llm_factory
-from langchain_huggingface import HuggingFaceEndpoint
-import asyncio
-
-# 1. We wrap the heavy calculation inside a pure synchronous worker function
-def _sync_ragas_worker(data_dict, hf_token):
-    dataset = Dataset.from_dict(data_dict)
-    try:
-        ragas_cloud_llm = HuggingFaceEndpoint(
-            repo_id="meta-llama/Llama-3.2-3B-Instruct",
-            task="text-generation",
-            huggingfacehub_api_token=hf_token,
-            provider="hf-inference",
-            temperature=0.0
-        )
-        ragas_instructor_llm = llm_factory(model="llama3.2", client=ragas_cloud_llm)
-        faithfulness_metric = Faithfulness(llm=ragas_instructor_llm)
-        answer_relevancy_metric = AnswerRelevancy(llm=ragas_instructor_llm)
-        
-        result = evaluate(dataset=dataset, metrics=[faithfulness_metric, answer_relevancy_metric])
-        print("\n📊 [Ragas Score Output Summary]:")
-        print(result)
-    except Exception as e:
-        print(f"⚠️ Ragas background scoring anomaly: {str(e)}")
-
-# 2. This is the function called by your main graph/API engine
-def run_ragas_evaluation(final_state: Dict[str, Any]):
-    print("\n⏳ Offloading Programmatic Evaluation to Background Thread...")
-    if not final_state["reranked_documents"]:
-        print("⚠️ No context documents retrieved. Skipping Ragas analysis.")
-        return
-
-    data_dict = {
-        "question": [final_state["query"]],
-        "retrieved_contexts": [final_state["reranked_documents"]],
-        "answer": [final_state["generation"]]
-    }
-    
-    # Spawn the heavy worker inside a non-blocking background OS thread
-    # This prevents FastAPI/Streamlit from timing out or hanging!
-    hf_token = os.getenv("HF_TOKEN")
-    asyncio.create_task(asyncio.to_thread(_sync_ragas_worker, data_dict, hf_token))
-    print("🚀 Response released to UI grid. Ragas calculation continuing in background.")

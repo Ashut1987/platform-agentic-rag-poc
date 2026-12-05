@@ -1,120 +1,142 @@
+import hashlib
 import os
-import sys
+from pathlib import Path
+from typing import Iterable, List
+
+import docx2txt
+import pypdf
 from dotenv import load_dotenv
-from pinecone import Pinecone, ServerlessSpec
+from langchain_core.documents import Document
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-import pypdf
-import docx2txt
-from langchain_core.documents import Document
+from pinecone import Pinecone, ServerlessSpec
 
-# ==========================================
-# 1. ENVIRONMENT & SECURITY VALIDATION LAYER
-# ==========================================
 load_dotenv()
 
-PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
-INDEX_NAME = os.getenv("INDEX_NAME", "agentic-rag-poc")
-DATA_DIR = r"C:\Users\ashut\platform-agentic-rag-poc\data_source"
 
-if not PINECONE_API_KEY:
-    print("\n❌ CRITICAL ERROR: PINECONE_API_KEY variable is missing from your '.env' file.")
-    sys.exit(1)
+class ConfigurationError(RuntimeError):
+    pass
 
-print("⚙️ Initializing secure local embedding model (all-MiniLM-L6-v2)...")
-embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 
-pc = Pinecone(api_key=PINECONE_API_KEY)
+def _read_document(path: Path, data_dir: Path) -> Document:
+    suffix = path.suffix.lower()
+    if suffix == ".txt":
+        content = path.read_text(encoding="utf-8", errors="ignore")
+    elif suffix == ".pdf":
+        reader = pypdf.PdfReader(str(path))
+        content = "\n".join(page.extract_text() or "" for page in reader.pages)
+    elif suffix == ".docx":
+        content = docx2txt.process(str(path))
+    else:
+        raise ValueError(f"Unsupported document type: {suffix}")
 
-# Verify or create index
-if INDEX_NAME not in pc.list_indexes().names():
-    print(f"📦 Index '{INDEX_NAME}' not found. Creating a serverless instance...")
-    pc.create_index(
-        name=INDEX_NAME,
-        dimension=384,
-        metric="cosine",
-        spec=ServerlessSpec(cloud="aws", region="us-east-1")
+    relative_source = path.relative_to(data_dir).as_posix()
+    return Document(
+        page_content=content,
+        metadata={
+            "source": relative_source,
+            "title": path.stem,
+            "document_type": suffix.lstrip("."),
+            "date": "",
+            "section": "",
+            "doc_id": hashlib.sha256(relative_source.encode("utf-8")).hexdigest(),
+            "doc_version": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        },
     )
 
-index = pc.Index(INDEX_NAME)
 
-# ==========================================
-# 2. DYNAMIC MULTI-FORMAT FILE SCANNING
-# ==========================================
-if not os.path.exists(DATA_DIR):
-    print(f"⚠️ Directory '{DATA_DIR}' does not exist.")
-    sys.exit(1)
+def load_documents(data_dir: Path) -> List[Document]:
+    supported_extensions = {".txt", ".pdf", ".docx"}
+    documents = []
+    seen_versions = set()
+    for path in sorted(data_dir.rglob("*")):
+        if path.is_file() and path.suffix.lower() in supported_extensions:
+            document = _read_document(path, data_dir)
+            version = document.metadata["doc_version"]
+            if version not in seen_versions:
+                documents.append(document)
+                seen_versions.add(version)
+    return documents
 
-raw_documents = []
-print(f"\n📁 Native OS scanning target folder: '{DATA_DIR}'...")
 
-for root, dirs, files in os.walk(DATA_DIR):
-    for file in files:
-        full_file_path = os.path.join(root, file)
-        ext = file.lower()
-        
-        try:
-            if ext.endswith('.txt'):
-                print(f"  Example text flag 📝 Parsing TXT File: {file}")
-                with open(full_file_path, "r", encoding="utf-8", errors="ignore") as f:
-                    raw_documents.append(Document(page_content=f.read(), metadata={"source": full_file_path}))
-            elif ext.endswith('.pdf'):
-                print(f"  Example pdf flag 📕 Parsing PDF File: {file}")
-                reader = pypdf.PdfReader(full_file_path)
-                pdf_text = "\n".join([page.extract_text() for page in reader.pages if page.extract_text()])
-                raw_documents.append(Document(page_content=pdf_text, metadata={"source": full_file_path}))
-            elif ext.endswith('.docx'):
-                print(f"  Example docx flag 📘 Parsing DOCX File: {file}")
-                raw_documents.append(Document(page_content=docx2txt.process(full_file_path), metadata={"source": full_file_path}))
-                
-        except Exception as e:
-            print(f"  ⚠️ Error parsing file {file}: {str(e)}")
+def _vector_id(doc_id: str, doc_version: str, chunk_index: int, content: str) -> str:
+    identity = f"{doc_id}:{doc_version}:{chunk_index}:{content}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
-print(f"\n📄 Scanning Completed. Total raw text segments successfully parsed: {len(raw_documents)}")
-if len(raw_documents) == 0:
-    print("⚠️ No valid documents were found to process. Pipeline stopped.")
-    sys.exit(0)
 
-# ==========================================
-# 3. HIERARCHICAL TEXT SPLITTING (OPTION B)
-# ==========================================
-print("\n🧠 Executing Production-Grade Hierarchical Text Splitting...")
-text_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=1000,     # Max characters per chunk (approx. 150-200 words)
-    chunk_overlap=200,   # Overlap buffer prevents splitting sentences or cutting vital context in half
-    length_function=len
-)
+def _make_vectors(
+    chunks: Iterable[Document], embeddings: HuggingFaceEmbeddings
+) -> List[dict]:
+    vectors = []
+    for chunk_index, doc in enumerate(chunks):
+        metadata = doc.metadata
+        content = doc.page_content
+        vectors.append(
+            {
+                "id": _vector_id(
+                    metadata["doc_id"],
+                    metadata["doc_version"],
+                    chunk_index,
+                    content,
+                ),
+                "values": embeddings.embed_query(content),
+                "metadata": {
+                    "source": metadata["source"],
+                    "title": metadata["title"],
+                    "document_type": metadata["document_type"],
+                    "date": metadata["date"],
+                    "section": metadata["section"],
+                    "doc_id": metadata["doc_id"],
+                    "doc_version": metadata["doc_version"],
+                    "chunk_index": chunk_index,
+                    "content": content,
+                },
+            }
+        )
+    return vectors
 
-all_semantic_chunks = text_splitter.split_documents(raw_documents)
-print(f"✂️ System split your assets into {len(all_semantic_chunks)} clean contextual fragments.")
 
-# ==========================================
-# 4. BATCH VECTOR EMBEDDING & PINECONE STORAGE
-# ==========================================
-print(f"🚀 Vectorizing chunks and executing batch upsert to Pinecone Index: '{INDEX_NAME}'...")
+def ingest() -> int:
+    pinecone_api_key = os.getenv("PINECONE_API_KEY")
+    if not pinecone_api_key:
+        raise ConfigurationError("PINECONE_API_KEY must be configured.")
 
-vectors_to_upsert = []
-for idx, doc in enumerate(all_semantic_chunks):
-    text_content = doc.page_content
-    source_file = doc.metadata.get("source", "unknown_source")
-    
-    # Generate vector embeddings entirely locally on hardware
-    chunk_embedding = embeddings.embed_query(text_content)
-    
-    # Use deterministic hash signatures to keep IDs completely unique per text block
-    vectors_to_upsert.append({
-        "id": f"doc_chunk_{idx}_{abs(hash(text_content)) % 100000}",
-        "values": chunk_embedding,
-        "metadata": {
-            "source": doc.metadata.get("source", "unknown_source"),
-            "content": text_content
-        }
-    })
+    data_dir = Path(os.getenv("DATA_DIR", "./data_source")).expanduser().resolve()
+    if not data_dir.is_dir():
+        raise ConfigurationError(f"DATA_DIR is not an existing directory: {data_dir}")
 
-# Batch upsert structures safely in blocks of 100
-batch_size = 100
-for i in range(0, len(vectors_to_upsert), batch_size):
-    chunk_batch = vectors_to_upsert[i:i + batch_size]
-    index.upsert(vectors=chunk_batch)
+    index_name = os.getenv("INDEX_NAME", "agentic-rag-poc")
+    namespace = os.getenv("PINECONE_NAMESPACE", "portfolio-documents")
+    documents = load_documents(data_dir)
+    if not documents:
+        raise ConfigurationError(f"No supported documents found in DATA_DIR: {data_dir}")
 
-print(f"\n🎯 Success! Your {INDEX_NAME} index has been completely populated with all files.")
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=1000, chunk_overlap=200, length_function=len
+    )
+    chunks = splitter.split_documents(documents)
+    embeddings = HuggingFaceEmbeddings(
+        model_name=os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+    )
+    vectors = _make_vectors(chunks, embeddings)
+
+    pinecone = Pinecone(api_key=pinecone_api_key)
+    if index_name not in pinecone.list_indexes().names():
+        pinecone.create_index(
+            name=index_name,
+            dimension=384,
+            metric="cosine",
+            spec=ServerlessSpec(cloud="aws", region=os.getenv("PINECONE_REGION", "us-east-1")),
+        )
+    index = pinecone.Index(index_name)
+
+    # This namespace is owned by ingestion; replace its vectors with this corpus.
+    index.delete(delete_all=True, namespace=namespace)
+    for start in range(0, len(vectors), 100):
+        index.upsert(vectors=vectors[start : start + 100], namespace=namespace)
+    return len(vectors)
+
+
+if __name__ == "__main__":
+    count = ingest()
+    print(f"Ingested {count} chunks into the configured Pinecone namespace.")

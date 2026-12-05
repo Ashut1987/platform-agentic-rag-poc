@@ -1,65 +1,172 @@
-import os
 import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager
+from typing import List, Literal, Optional
+
 import uvicorn
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-from typing import List, Dict, Any
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, field_validator
+
 from app import ProductionAgentGraph
 
-# Initialize FastAPI app engine
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    graph = ProductionAgentGraph()
+    application.state.agent_executor = graph.build_graph()
+    application.state.agent_system = graph
+    application.state.request_timeout = float(
+        os.getenv("REQUEST_TIMEOUT_SECONDS", "120")
+    )
+    yield
+
+
 app = FastAPI(
     title="Agentic RAG Core Gateway API",
-    description="Decoupled production endpoint layer for your portfolio documents pipeline.",
-    version="1.0.0"
+    description="API for the local Agentic RAG document assistant.",
+    version="1.1.0",
+    lifespan=lifespan,
 )
 
-# Instantiate our graph brain structure once at server initialization
-agent_system = ProductionAgentGraph()
-agent_executor = agent_system.build_graph()
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS", "http://localhost:8501,http://127.0.0.1:8501"
+    ).split(",")
+    if origin.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
 
 class QueryRequest(BaseModel):
-    query: str
+    query: str = Field(min_length=1, max_length=4000)
+    document_type: Optional[Literal["txt", "pdf", "docx"]] = None
+    source: Optional[str] = Field(default=None, max_length=512)
+
+    @field_validator("query")
+    @classmethod
+    def reject_blank_query(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Query text cannot be blank.")
+        return normalized
+
+    @field_validator("source")
+    @classmethod
+    def normalize_source(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Source filter cannot be blank.")
+        return normalized
+
+
+class SourceCitation(BaseModel):
+    chunk_id: str
+    document_id: str
+    document_version: str
+    source: str
+    title: str
+    document_type: str
+    date: str
+    section: str
+    chunk_index: int
+
 
 class QueryResponse(BaseModel):
     query: str
     generation: str
     sub_queries: List[str]
     retrieved_documents: List[str]
+    sources: List[SourceCitation]
 
-# FIX: Thread-isolated worker that safely establishes a dedicated async loop for LangGraph
-def _thread_async_graph_worker(query_text: str) -> Dict[str, Any]:
-    inputs = {"query": query_text, "loop_count": 0}
-    # Create a fresh, isolated async event loop completely separated from the FastAPI thread
-    loop = asyncio.new_event_loop()
-    try:
-        asyncio.set_event_loop(loop)
-        # Execute the native .ainvoke framework cleanly within its own private sandbox
-        return loop.run_until_complete(agent_executor.ainvoke(inputs))
-    finally:
-        loop.close()
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+async def readiness(request: Request):
+    dependencies = await request.app.state.agent_system.check_dependencies()
+    is_ready = all(dependencies.values())
+    if not is_ready:
+        raise HTTPException(
+            status_code=503,
+            detail={"status": "not_ready", "dependencies": dependencies},
+        )
+    return {"status": "ready", "dependencies": dependencies}
+
 
 @app.post("/api/v1/query", response_model=QueryResponse)
-async def query_agent_endpoint(request: QueryRequest):
-    if not request.query.strip():
-        raise HTTPException(status_code=400, detail="Query text cannot be empty.")
-    
+async def query_agent_endpoint(request: QueryRequest, http_request: Request):
     try:
-        print(f"\n📥 REST API Call received. Offloading async graph to private loop thread for: '{request.query}'")
-        
-        # Offload the execution to a background thread to prevent FastAPI from hanging
-        final_state = await asyncio.to_thread(_thread_async_graph_worker, request.query)
-        
-        print(f"📤 Graph execution finalized successfully. Releasing payload back to UI.")
-        return {
-            "query": final_state["query"],
-            "generation": final_state["generation"],
-            "sub_queries": final_state.get("sub_queries", []),
-            "retrieved_documents": final_state.get("retrieved_documents", [])
-        }
-    except Exception as e:
-        print(f"❌ Core execution exception: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Agent internal processing failure: {str(e)}")
+        final_state = await asyncio.wait_for(
+            http_request.app.state.agent_executor.ainvoke(
+                {
+                    "query": request.query,
+                    "document_type": request.document_type,
+                    "source": request.source,
+                    "loop_count": 0,
+                }
+            ),
+            timeout=http_request.app.state.request_timeout,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=504, detail="The request exceeded the processing time limit."
+        )
+    except Exception as error:
+        logger.error("Agent request failed (%s).", type(error).__name__)
+        raise HTTPException(
+            status_code=500, detail="The request could not be processed."
+        )
+
+    chunks = (
+        []
+        if final_state.get("rejected")
+        else final_state.get("reranked_documents", [])
+    )
+    sources = []
+    seen_sources = set()
+    for chunk in chunks:
+        source_id = chunk["id"]
+        if source_id in seen_sources:
+            continue
+        seen_sources.add(source_id)
+        sources.append(
+            SourceCitation(
+                chunk_id=chunk["id"],
+                document_id=chunk["doc_id"],
+                document_version=chunk["doc_version"],
+                source=chunk["source"],
+                title=chunk["title"],
+                document_type=chunk["document_type"],
+                date=chunk["date"],
+                section=chunk["section"],
+                chunk_index=chunk["chunk_index"],
+            )
+        )
+
+    return QueryResponse(
+        query=final_state["query"],
+        generation=final_state["generation"],
+        sub_queries=final_state.get("sub_queries", []),
+        retrieved_documents=[chunk["content"] for chunk in chunks],
+        sources=sources,
+    )
+
 
 if __name__ == "__main__":
-    # Boot server locally on port 8000 using standard module naming convention
     uvicorn.run("api:app", host="127.0.0.1", port=8000, reload=False)

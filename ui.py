@@ -1,4 +1,6 @@
 import streamlit as st
+import os
+
 import httpx
 
 st.set_page_config(
@@ -11,7 +13,7 @@ st.title("🤖 Ashutosh Tiwari Profile - Agentic RAG Assistant")
 st.subheader("Query your verified resume portfolio databank with real-time Self-RAG factual correction loops.")
 
 # Set target backend API coordinator mapping link
-API_URL = "http://localhost:8000/api/v1/query"
+API_URL = os.getenv("API_URL", "http://127.0.0.1:8000/api/v1/query")
 
 # Initialize interactive chat session variables memory
 if "chat_history" not in st.session_state:
@@ -31,18 +33,13 @@ if user_prompt:
     with st.chat_message("user"):
         st.write(user_prompt)
         
-    # 2. Open an active loader spinner container while talking to the API layer
-      # 2. Open an active loader spinner container while talking to the API layer
-        # 2. Open an active loader spinner container while talking to the API layer
     with st.chat_message("assistant"):
-        with st.spinner("Brain calculating... Searching Pinecone indices & fact-checking hallucination boundaries..."):
+        with st.spinner("Searching the document collection and checking the answer..."):
             try:
-                # CORRECTION: Changed parameter argument 'proxies' to 'proxy=None' 
-                # This explicitly forces modern HTTPX libraries to bypass network lookup routing rules.
                 with httpx.Client(trust_env=False, proxy=None) as client:
                     response = client.post(
-                        API_URL, 
-                        json={"query": user_prompt}, 
+                        API_URL,
+                        json={"query": user_prompt},
                         timeout=180.0
                     )
                 
@@ -53,13 +50,19 @@ if user_prompt:
                     st.write(answer_text)
                     st.session_state.chat_history.append({"role": "assistant", "text": answer_text})
                     
-                    # Optional sidebar details panel detailing tracking structures
-                    with st.sidebar:
-                        st.write("### Latest Request Graph Metrics Summary")
-                        st.write(f"**Decomposed Queries:** {payload.get('sub_queries')}")
-                        st.write(f"**Total Pinecone Chunks Fetched:** {len(payload.get('retrieved_documents', []))}")
+                    if payload.get("sources"):
+                        with st.expander("Sources used"):
+                            for source in payload["sources"]:
+                                st.write(
+                                    f"- {source['title']} "
+                                    f"({source['source']}, chunk {source['chunk_index']})"
+                                )
                 else:
-                    error_msg = f"⚠️ Backend error code received: {response.status_code}. Technical breakdown: {response.text}"
-                    st.error(error_msg)
-            except Exception as e:
-                st.error(f"❌ Connection to FastAPI server gateway refused: {str(e)}")
+                    st.error(
+                        f"The assistant could not complete this request "
+                        f"(HTTP {response.status_code}). Please try again."
+                    )
+            except httpx.TimeoutException:
+                st.error("The request timed out. Please try again.")
+            except httpx.HTTPError:
+                st.error("Could not reach the assistant API. Check that it is running and retry.")

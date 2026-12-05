@@ -1,114 +1,87 @@
-# Production-Grade Decoupled Agentic RAG System
+# Local Agentic RAG POC
 
-An enterprise-grade, resource-optimized **Agentic RAG (Retrieval-Augmented Generation)** portfolio assistant. This system features an asynchronous state graph orchestration loop built on **LangGraph**, live indexing against a cloud **Pinecone Index**, a localized adversarial fact-checking gate (**Self-RAG**), and a completely decoupled front-end architecture.
+A small document-question-answering application using FastAPI, Streamlit, LangGraph,
+Pinecone, local sentence-transformer embeddings, and an OpenAI-compatible local
+`llama-server`. Pinecone stores the vectors and document chunks; the language model
+endpoint is configured separately and defaults to loopback.
 
----
+## Requirements
 
-## 🏗️ Architectural Topology Diagram
+- Python 3.11 or 3.12
+- A Pinecone index/API key
+- `llama-server` with an OpenAI-compatible `/v1` endpoint
+- A local model file (not included in this repository)
 
-```text
-       +-------------------------------------------------+
-
-       |         USER WEB INTERFACE (ui.py)             |
-       |  Streamlit Chat Application Dashboard UI [8501] |
-       +-----------------------┬-------------------------+
-                               │
-                               │ Asynchronous HTTP REST (Proxy Bypass)
-                               ▼
-       +-------------------------------------------------+
-
-       |         API SERVER GATEWAY (api.py)             |
-       |  FastAPI Router / Dedicated OS Worker Thread     |
-       +-----------------------┬-------------------------+
-                               │
-                               │ Thread-Isolated Invoke State
-                               ▼
-       +-------------------------------------------------+
-
-       |       CORE STATE MACHINE CORE (app.py)          |
-       |  LangGraph Cyclic Orchestrator Workflow         |
-       +------------------┬─────────────────┬------------+
-                          │                 │
-     Live Vector Queries  │                 │ Local Sockets (Port 11435)
-                          ▼                 ▼
-   ┌───────────────────────────┐     ┌───────────────────────────┐
-   │  PINECONE CLOUD DATABASE  │     │   LOCAL EVALUATOR CRITIC  │
-   │ Serverless Context Index  │     │   llama-server / Qwen 0.5B│
-   └───────────────────────────┘     └───────────────────────────┘
-```
-
----
-
-## ⚡ Key Architectural Optimizations (Low-Compute Update)
-
-1. **Decoupled API & User Interface Layer:** Separates user interactions from heavy model execution frameworks, resolving Windows async thread locks.
-2. **GPU-Free Native CPU Execution:** Configures local compute instances via `llama-server.exe` to run strictly inside system memory using `--device none`, completely wiping out local graphics hardware `OutOfDeviceMemory` allocation crashes.
-3. **Adversarial Fact-Check Quality Gate (Self-RAG):** Integrates an active local micro-critic (`Qwen2.5`) to validate synthesis responses on the fly, systematically eliminating hallucinations.
-4. **Context Throttling & Direct IP Bindings:** Restricts retrieval limits dynamically to optimize CPU processing footprints, allowing synthesis loops to resolve in under 5 seconds.
-
----
-
-## 🛠️ Environment Workspace Initialization
-
-### 1. Model Matrix Requirements
-To keep your laptop's memory footprint light, download and run the micro evaluator critic model. Ensure it is configured with low-thread constraints inside its own standalone PowerShell background terminal:
+## Setup
 
 ```powershell
-cd C:\Users\ashut\platform-agentic-rag-poc
-
-# Run the localized validation gate on Port 11435 using system RAM
-llama-server --model ./models/Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf --port 11435 --ctx-size 2048 --gpu-layers 0 --threads 2 --device none
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-### 2. Synchronization of Project Files
-Initialize your virtual environment, update pip tracking files, and synchronize your package dependencies:
-```bash
-python -m venv venv
-# On Windows PowerShell:
-.\venv\Scripts\activate
+Edit `.env` and set `PINECONE_API_KEY`. Set `DATA_DIR` to the directory containing
+your documents; the default is `./data_source`. Model base URL, model aliases, API
+URL, timeouts, namespace, and CORS origins can also be configured there.
 
-pip install fastapi uvicorn streamlit httpx pinecone-client langchain-core langchain-openai langchain-ollama python-dotenv datasets ragas
+Start a local model server. For example:
+
+```powershell
+llama-server --model .\models\Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf `
+  --host 127.0.0.1 --port 11435 --alias local-model `
+  --ctx-size 2048 --gpu-layers 0 --threads 2
 ```
 
-### 3. File System Parameter Specifications (`.env`)
-Create an explicit environment configuration block inside a file named exactly `.env` in your root folder:
-```env
-PINECONE_API_KEY=your_secret_pinecone_cloud_key_here
-INDEX_NAME=agentic-rag-poc
-DATA_DIR=data_source
-HF_TOKEN=your_upgraded_hf_write_token_here
+The default API base URL is `http://127.0.0.1:11435/v1`. Set `GENERATOR_MODEL` and
+`CRITIC_MODEL` to the model alias exposed by your server.
+
+## Ingest documents
+
+Put supported `.txt`, `.pdf`, and `.docx` files under `DATA_DIR`, then run:
+
+```powershell
+python ingest.py
 ```
 
----
+Ingestion deterministically hashes document/chunk identities and replaces all
+vectors in `PINECONE_NAMESPACE`. Use a namespace dedicated to this application:
+the command deletes that namespace's existing vectors before loading the current
+corpus. Identical extracted document contents are indexed once. Distinct content
+versions remain separate; use the API's exact `source` filter or curate `DATA_DIR`
+when you need to avoid mixing tailored versions. `data_source/` is
+ignored for future additions, but files already tracked by Git remain in the
+repository and its history; `.gitignore` does not remove them. Review privacy,
+copyright, and employment terms before publishing or sharing the repository.
 
-## 🚀 Runtime Execution Matrix
+## Run the application
 
-To run the complete production workspace layout, launch these processes across separate terminal windows:
+In separate terminals:
 
-* **Terminal Window 1: The Core Backend API Server Gateway**
-  ```bash
-  .\venv\Scripts\activate
-  python api.py
-  ```
-  *Hosts the worker-thread isolated endpoint at `http://127.0.0.1:8000` (Swagger docs live at `/docs`).*
-
-* **Terminal Window 2: The Visual Chat Application Interface**
-  ```bash
-  .\venv\Scripts\activate
-  streamlit run ui.py
-  ```
-  *Spins up your user dashboard application window natively on Port `8501`.*
-
----
-
-## ⚠️ Git Configuration Rules (`.gitignore`)
-This repository enforces strict size parameters. Heavy models and hidden machine tracing caches are systematically ignored before pushes to the cloud repository branch:
-```text
-venv/
-__pycache__/
-models/
-*.gguf
-.env
-.phoenix/
-phoenix.db
+```powershell
+python api.py
 ```
+
+```powershell
+streamlit run ui.py
+```
+
+The UI defaults to `http://127.0.0.1:8000/api/v1/query`; configure `API_URL` to use
+another API host. FastAPI provides `/health`, `/ready`, and interactive API docs at
+`/docs`. Readiness reports Pinecone and local model health.
+
+## Retrieval behavior
+
+The graph retrieves up to eight candidates per query, deduplicates by stable vector
+ID, reranks by vector similarity and query-term overlap, and passes the top five
+chunks to generation. Requests may optionally filter retrieval to `txt`, `pdf`, or
+`docx` and/or an exact relative `source` path. A structured critic verdict checks
+groundedness, relevance, insufficient evidence, and unsupported claims. On failure
+it rewrites the search query once by default, using the draft and retrieved context;
+exhausted or malformed verdicts produce a safe insufficient-evidence response.
+Successful responses include source and chunk citations.
+
+No RAGAS evaluation runs during chat requests. Evaluation, licensing, secret-scan
+automation, Docker deployment, and removal of already-tracked personal documents
+are not configured by this POC.

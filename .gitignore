@@ -10,9 +10,18 @@ models/
 
 # Environment hidden key payloads
 .env
+.env.*
+!.env.example
 
 # System tracing blocks & caches
 .phoenix/
 phoenix.db
+*.db
+*.sqlite
+*.sqlite3
 .idea/
 .vscode/
+
+# Private source documents and local exports
+data_source/
+exports/

@@ -1,24 +1,20 @@
-# Core Vector Database & Telemetry
-pinecone[grpc]
-arize-phoenix>=4.0.0
-openinference-instrumentation-langchain
+# API and UI
+fastapi>=0.115,<0.116
+uvicorn[standard]>=0.34,<0.35
+httpx>=0.28,<0.29
+streamlit>=1.43,<1.44
+pydantic>=2.10,<3
 
-# LangChain Ecosystem Stable Modules
-langchain>=0.3.0
-langgraph>=0.2.0
-langchain-ollama>=0.2.0
-langchain-huggingface>=0.0.3
-langchain-text-splitters>=0.3.0
+# Retrieval, graph orchestration, and model clients
+pinecone[grpc]>=5.4,<6
+langchain-core>=0.3,<0.4
+langgraph>=0.2,<0.3
+langchain-openai>=0.3,<0.4
+langchain-huggingface>=0.1,<0.2
+langchain-text-splitters>=0.3,<0.4
 
-# Native File Parsing Libraries
-pypdf>=4.0.0
-docx2txt>=0.8
-
-# Mathematical and AI Inference Computation Backends
-sentence-transformers>=3.0.0
-openai==1.109.1
-datasets>=2.14.0
-ragas>=0.2.0
-
-# System Utilities
-python-dotenv>=1.0.0
+# Local embeddings and document parsing
+sentence-transformers>=3,<4
+pypdf>=5,<6
+docx2txt>=0.8,<0.9
+python-dotenv>=1,<2
